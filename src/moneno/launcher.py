@@ -6,7 +6,6 @@ import re
 import runpy
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
 
 import typer
 from rich.console import Console
@@ -41,7 +40,7 @@ def package_for_import(module: str) -> str:
     return IMPORT_TO_PACKAGE.get(top, top)
 
 
-def suggest(name: str, known: List[str]) -> List[str]:
+def suggest(name: str, known: list[str]) -> list[str]:
     """Return up to 3 likely intended experiment names for a mistyped *name*."""
     if not name:
         return []
@@ -53,7 +52,7 @@ def suggest(name: str, known: List[str]) -> List[str]:
         if difflib.SequenceMatcher(None, name, k).ratio() >= 0.5
         or difflib.SequenceMatcher(None, name, k[: len(name)]).ratio() >= 0.8
     ]
-    seen: List[str] = []
+    seen: list[str] = []
     for k in prefix + fuzzy:
         if k not in seen:
             seen.append(k)
@@ -78,7 +77,7 @@ def experiments_dir() -> Path:
     return Path(__file__).resolve().parent / "experimental"
 
 
-def discover(directory: Path) -> List[Tuple[str, str]]:
+def discover(directory: Path) -> list[tuple[str, str]]:
     """Return ``[(name, summary), ...]`` for ``*.py`` files in *directory*.
 
     Only flat ``*.py`` files are considered; names starting with ``_`` are
@@ -86,7 +85,7 @@ def discover(directory: Path) -> List[Tuple[str, str]]:
     cannot be parsed is listed with summary ``(unparseable)``.
     """
     directory = Path(directory)
-    results: List[Tuple[str, str]] = []
+    results: list[tuple[str, str]] = []
     for path in sorted(directory.glob("*.py")):
         if path.name.startswith("_"):
             continue
@@ -128,7 +127,7 @@ def complete_experiment(incomplete: str):
             yield name
 
 
-def _run(name: str, args: List[str]) -> None:
+def _run(name: str, args: list[str]) -> None:
     directory = experiments_dir()
     known = {n for n, _ in discover(directory)}
     if name not in known:
@@ -167,7 +166,7 @@ def _new(name: str) -> None:
         path = scaffold(name, experiments_dir())
     except ValueError as exc:
         err_console.print(f"[red]{escape(str(exc))}[/red]")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from None
     console.print(f"[green]Created {escape(str(path))}[/green]")
     console.print(f"Run it with: moneno-x {name}")
 
@@ -175,17 +174,17 @@ def _new(name: str) -> None:
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def main(
     ctx: typer.Context,
-    name: Optional[str] = typer.Argument(
+    name: str | None = typer.Argument(
         None, autocompletion=complete_experiment, help="Experiment name to run"
     ),
     list_experiments: bool = typer.Option(False, "--list", help="List available experiments"),
-    new: Optional[str] = typer.Option(None, "--new", help="Scaffold a new experiment"),
+    new: str | None = typer.Option(None, "--new", help="Scaffold a new experiment"),
 ) -> None:
     """Run or scaffold experimental scripts.
 
     Everything after the experiment name is passed to the experiment as-is,
-    including flags like ``--help``. A ``--`` right after the name is optional
-    and is dropped.
+    including flags like --help. A "--" right after the name is optional and
+    is dropped.
     """
     if new is not None:
         _new(new)

@@ -3,8 +3,8 @@
 import logging
 import os
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import List, Sequence, Tuple
 
 import typer
 from pypdf import PdfReader, PdfWriter
@@ -63,7 +63,7 @@ def _write_atomic(writer: PdfWriter, output: Path) -> None:
         raise
 
 
-def merge_pdfs(inputs: Sequence[Path], output: Path) -> List[Tuple[str, int]]:
+def merge_pdfs(inputs: Sequence[Path], output: Path) -> list[tuple[str, int]]:
     """Merge *inputs* into *output*, in order.
 
     Returns ``[(filename, page_count), ...]`` for each input. Uses
@@ -72,7 +72,7 @@ def merge_pdfs(inputs: Sequence[Path], output: Path) -> List[Tuple[str, int]]:
     written.
     """
     writer = PdfWriter()
-    results: List[Tuple[str, int]] = []
+    results: list[tuple[str, int]] = []
     for raw in inputs:
         path = Path(raw)
         reader = _open(path)
@@ -109,7 +109,7 @@ def _fail(message: str) -> None:
 
 @app.command()
 def main(
-    inputs: List[Path] = typer.Argument(..., help="PDF files to merge, in order"),
+    inputs: list[Path] = typer.Argument(..., help="PDF files to merge, in order"),
     output: Path = typer.Option(Path("merged.pdf"), "-o", "--output", help="Output PDF path"),
     force: bool = typer.Option(False, "--force", help="Overwrite the output file if it exists"),
 ) -> None:

@@ -23,9 +23,9 @@ def build_docx(path: Path, media: dict, rels: str = "", document: str = "") -> N
 
 def _rels(entries):
     body = "".join(
-        '<Relationship Id="{rid}" '
+        f'<Relationship Id="{rid}" '
         'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
-        'Target="{target}"/>'.format(rid=rid, target=target)
+        f'Target="{target}"/>'
         for rid, target in entries
     )
     return (

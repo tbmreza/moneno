@@ -5,8 +5,8 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, List, Optional, Set, Tuple
 
 import typer
 from rich.console import Console
@@ -48,11 +48,11 @@ def _is_media(member: str) -> bool:
     return member.startswith("word/media/") and _basename(member) not in ("", ".", "..")
 
 
-def _media_members(zf: zipfile.ZipFile) -> List[str]:
+def _media_members(zf: zipfile.ZipFile) -> list[str]:
     return [name for name in zf.namelist() if _is_media(name)]
 
 
-def _ordered_members(zf: zipfile.ZipFile, members: List[str]) -> List[str]:
+def _ordered_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
     """Order members by appearance in ``word/document.xml`` (via its rels).
 
     Media not referenced from the document body (headers, footers, unused
@@ -79,8 +79,8 @@ def _ordered_members(zf: zipfile.ZipFile, members: List[str]) -> List[str]:
             rel_map[rid] = resolved
 
     wanted = set(members)
-    ordered: List[str] = []
-    seen: Set[str] = set()
+    ordered: list[str] = []
+    seen: set[str] = set()
     if doc_path in names:
         root = ET.fromstring(zf.read(doc_path))
         for el in root.iter():
@@ -94,7 +94,7 @@ def _ordered_members(zf: zipfile.ZipFile, members: List[str]) -> List[str]:
     return ordered
 
 
-def _unique(name: str, used: Set[str]) -> str:
+def _unique(name: str, used: set[str]) -> str:
     """Return *name*, or ``stem_2.ext``, ``stem_3.ext``... if already used.
 
     Comparison ignores case, since Windows and macOS file systems do.
@@ -115,8 +115,8 @@ def extract_images(
     docx: Path,
     out_dir: Path,
     ordered: bool = False,
-    on_warning: Optional[Callable[[str], None]] = None,
-) -> List[Tuple[str, int]]:
+    on_warning: Callable[[str], None] | None = None,
+) -> list[tuple[str, int]]:
     """Extract ``word/media/*`` from *docx* into *out_dir*.
 
     Copies bytes verbatim (no re-encoding). Only the basename of each zip
@@ -166,8 +166,8 @@ def extract_images(
         except OSError as exc:
             raise DocxError(f"Could not create '{out_dir}': {exc.strerror or exc}") from exc
 
-        results: List[Tuple[str, int]] = []
-        used: Set[str] = set()
+        results: list[tuple[str, int]] = []
+        used: set[str] = set()
         for index, member in enumerate(members, start=1):
             name = _safe_name(_basename(member))
             if ordered:
@@ -180,7 +180,8 @@ def extract_images(
             try:
                 (out_dir / name).write_bytes(data)
             except OSError as exc:
-                raise DocxError(f"Could not write '{out_dir / name}': {exc.strerror or exc}") from exc
+                reason = exc.strerror or exc
+                raise DocxError(f"Could not write '{out_dir / name}': {reason}") from exc
             results.append((name, len(data)))
 
     return results

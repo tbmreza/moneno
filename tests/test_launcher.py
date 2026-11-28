@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from moneno import launcher
@@ -78,7 +79,10 @@ def test_new_scaffolds(tmp_path: Path, monkeypatch) -> None:
 
 def test_cli_argument_forwarding(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
-    _write(tmp_path / "exp.py", 'import sys\nif __name__ == "__main__": print("ARGS:", sys.argv[1:])\n')
+    _write(
+        tmp_path / "exp.py",
+        'import sys\nif __name__ == "__main__": print("ARGS:", sys.argv[1:])\n',
+    )
 
     monkeypatch.setattr("sys.argv", ["moneno-x", "exp", "--help", "-v"])
     called = False
@@ -173,8 +177,6 @@ def test_leading_double_dash_is_dropped(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_module_not_found_without_name_is_reraised(tmp_path: Path, monkeypatch) -> None:
-    import pytest
-
     monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
     _write(tmp_path / "buggy.py", '"""x"""\n')
 
@@ -188,8 +190,6 @@ def test_module_not_found_without_name_is_reraised(tmp_path: Path, monkeypatch) 
 
 
 def test_experiment_exit_code_is_preserved(tmp_path: Path, monkeypatch) -> None:
-    import pytest
-
     monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
     _write(tmp_path / "exits.py", '"""x"""\n')
 
