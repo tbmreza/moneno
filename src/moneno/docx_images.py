@@ -25,6 +25,13 @@ R_ID = f"{{{REL_NS}}}id"
 # Characters Windows refuses in file names, plus ASCII control characters.
 _UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+# Default cap on the total uncompressed size of extracted images. A real .docx
+# rarely holds more than a few hundred MB of images; a "zip bomb" can claim
+# many GB from a tiny file.
+DEFAULT_MAX_TOTAL_MB = 1024
+_MB = 1024 * 1024
+_CHUNK = 1024 * 1024
+
 # Errors zipfile can raise while reading a damaged or unsupported archive member.
 _ZIP_READ_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError)
 
@@ -116,6 +123,7 @@ def extract_images(
     out_dir: Path,
     ordered: bool = False,
     on_warning: Callable[[str], None] | None = None,
+    max_total_bytes: int | None = DEFAULT_MAX_TOTAL_MB * _MB,
 ) -> list[tuple[str, int]]:
     """Extract ``word/media/*`` from *docx* into *out_dir*.
 
@@ -126,6 +134,10 @@ def extract_images(
 
     If *ordered* is set but the document XML can't be parsed, images are
     extracted in archive order and *on_warning* is called with a message.
+
+    *max_total_bytes* caps the total uncompressed size written (``None`` for
+    no cap). It is checked against the archive's declared sizes before
+    anything is written, and enforced again while copying.
     """
     docx = Path(docx)
     out_dir = Path(out_dir)
@@ -159,6 +171,11 @@ def extract_images(
                         "archive order instead of order of appearance."
                     )
 
+        if max_total_bytes is not None:
+            declared = sum(info.file_size for info in zf.infolist() if _is_media(info.filename))
+            if declared > max_total_bytes:
+                raise DocxError(_too_big(docx, declared, max_total_bytes))
+
         if out_dir.exists() and not out_dir.is_dir():
             raise DocxError(f"Output path exists and is not a directory: {out_dir}")
         try:
@@ -168,23 +185,45 @@ def extract_images(
 
         results: list[tuple[str, int]] = []
         used: set[str] = set()
+        written_total = 0
         for index, member in enumerate(members, start=1):
             name = _safe_name(_basename(member))
             if ordered:
                 name = f"{index:03d}_{name}"
             name = _unique(name, used)
+            target = out_dir / name
+            size = 0
             try:
-                data = zf.read(member)
+                with zf.open(member) as src, target.open("wb") as dst:
+                    while chunk := src.read(_CHUNK):
+                        size += len(chunk)
+                        if max_total_bytes is not None and written_total + size > max_total_bytes:
+                            raise DocxError(_too_big(docx, written_total + size, max_total_bytes))
+                        dst.write(chunk)
+            except DocxError:
+                target.unlink(missing_ok=True)
+                raise
             except _ZIP_READ_ERRORS as exc:
+                target.unlink(missing_ok=True)
                 raise DocxError(f"'{docx}' is damaged: could not read {member} ({exc}).") from exc
-            try:
-                (out_dir / name).write_bytes(data)
             except OSError as exc:
-                reason = exc.strerror or exc
-                raise DocxError(f"Could not write '{out_dir / name}': {reason}") from exc
-            results.append((name, len(data)))
+                target.unlink(missing_ok=True)
+                raise DocxError(f"Could not write '{target}': {exc.strerror or exc}") from exc
+            written_total += size
+            results.append((name, size))
 
     return results
+
+
+def _too_big(docx: Path, size: int, limit: int) -> str:
+    return (
+        f"'{docx}' holds more than {_fmt_mb(limit)} of images ({_fmt_mb(size)} or more "
+        "uncompressed). If you trust this file, raise the limit with --max-size."
+    )
+
+
+def _fmt_mb(n: int) -> str:
+    return f"{n / _MB:,.0f} MB" if n >= _MB else f"{n:,} bytes"
 
 
 def _fail(message: str) -> None:
@@ -200,6 +239,13 @@ def main(
     ordered: bool = typer.Option(
         False, "--ordered", help="Prefix files 001_, 002_... by order of appearance in the document"
     ),
+    max_size: int = typer.Option(
+        DEFAULT_MAX_TOTAL_MB,
+        "--max-size",
+        min=0,
+        metavar="MB",
+        help="Refuse files whose images total more than this many MB uncompressed (0: no limit)",
+    ),
 ) -> None:
     """Extract original-quality images from a .docx file."""
     out_dir = output if output is not None else docx.with_name(docx.stem + "_images")
@@ -213,7 +259,13 @@ def main(
         err_console.print(f"[yellow]{escape(message)}[/yellow]")
 
     try:
-        results = extract_images(docx, out_dir, ordered=ordered, on_warning=warn)
+        results = extract_images(
+            docx,
+            out_dir,
+            ordered=ordered,
+            on_warning=warn,
+            max_total_bytes=max_size * _MB if max_size else None,
+        )
     except DocxError as exc:
         _fail(str(exc))
 

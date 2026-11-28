@@ -1,9 +1,11 @@
+import struct
 import zipfile
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
-from moneno.docx_images import app, extract_images
+from moneno.docx_images import DocxError, app, extract_images
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png-bytes"
 JPEG = b"\xff\xd8\xff\xe0" + b"fake-jpeg-bytes"
@@ -375,3 +377,91 @@ def test_brackets_in_names_are_shown_verbatim(tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     assert "[bold]pic.png" in result.output
+
+
+# --- size cap (zip bombs) -----------------------------------------------------
+
+MB = 1024 * 1024
+
+
+def _bomb(path: Path, megabytes: int) -> None:
+    """A tiny .docx whose one image inflates to *megabytes* of zeros."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", DOC)
+        zf.writestr("word/media/huge.png", b"\0" * (megabytes * MB))
+
+
+def test_zip_bomb_refused_before_writing(tmp_path: Path) -> None:
+    docx = tmp_path / "bomb.docx"
+    _bomb(docx, 20)
+    assert docx.stat().st_size < 100_000  # tiny on disk
+
+    out = tmp_path / "out"
+    with pytest.raises(DocxError, match="--max-size"):
+        extract_images(docx, out, max_total_bytes=5 * MB)
+    assert not out.exists()
+
+
+def test_size_cap_counts_all_images_together(tmp_path: Path) -> None:
+    docx = tmp_path / "many.docx"
+    with zipfile.ZipFile(docx, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", DOC)
+        for i in range(4):
+            zf.writestr(f"word/media/img{i}.png", b"\0" * (2 * MB))
+
+    with pytest.raises(DocxError):
+        extract_images(docx, tmp_path / "out", max_total_bytes=7 * MB)
+    assert len(extract_images(docx, tmp_path / "ok", max_total_bytes=8 * MB)) == 4
+
+
+def test_cli_max_size_flag(tmp_path: Path) -> None:
+    docx = tmp_path / "bomb.docx"
+    _bomb(docx, 3)
+
+    refused = _extract(str(docx), "-o", str(tmp_path / "a"), "--max-size", "2")
+    msg = _one_line_error(refused)
+    assert "--max-size" in msg
+    assert not (tmp_path / "a").exists()
+
+    raised = _extract(str(docx), "-o", str(tmp_path / "b"), "--max-size", "3")
+    assert raised.exit_code == 0, raised.output
+    assert (tmp_path / "b" / "huge.png").stat().st_size == 3 * MB
+
+    unlimited = _extract(str(docx), "-o", str(tmp_path / "c"), "--max-size", "0")
+    assert unlimited.exit_code == 0, unlimited.output
+
+
+def test_cli_rejects_negative_max_size(tmp_path: Path) -> None:
+    docx = tmp_path / "r.docx"
+    build_docx(docx, {"image1.png": PNG}, document=DOC)
+
+    result = _extract(str(docx), "-o", str(tmp_path / "out"), "--max-size", "-1")
+
+    assert result.exit_code == 2
+
+
+def test_default_cap_allows_normal_documents(tmp_path: Path) -> None:
+    docx = tmp_path / "normal.docx"
+    _bomb(docx, 5)
+
+    result = _extract(str(docx), "-o", str(tmp_path / "out"))
+
+    assert result.exit_code == 0, result.output
+
+
+def test_lying_size_header_is_reported_as_damaged(tmp_path: Path) -> None:
+    # Claim the image is 10 bytes while it really inflates to 2 MB. zipfile
+    # stops at the declared size and fails the CRC check; no partial file.
+    docx = tmp_path / "liar.docx"
+    _bomb(docx, 2)
+    raw = bytearray(docx.read_bytes())
+    real = struct.pack("<I", 2 * MB)
+    while (i := raw.find(real)) != -1:
+        raw[i : i + 4] = struct.pack("<I", 10)
+    docx.write_bytes(bytes(raw))
+
+    out = tmp_path / "out"
+    msg = _one_line_error(_extract(str(docx), "-o", str(out)))
+
+    assert "damaged" in msg
+    assert list(out.iterdir()) == []
