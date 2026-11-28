@@ -21,7 +21,10 @@ experimental = [
 ]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = [
+    "pytest",
+    "ruff>=0.17.6",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -29,3 +32,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/moneno"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# Typer declares CLI options as `param = typer.Option(...)` defaults.
+ignore = ["B008"]

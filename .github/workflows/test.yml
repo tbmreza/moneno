@@ -5,12 +5,29 @@ on:
     branches: [main]
   pull_request:
 
+defaults:
+  run:
+    # Same shell everywhere, including Windows (where the default is PowerShell).
+    shell: bash
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - name: Ruff
+        run: uv run --no-sync ruff check --output-format=github .
+
+  test:
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -30,3 +47,9 @@ jobs:
                   importlib.import_module(f"moneno.experimental.{m.name}")
                   print("ok", m.name)
           PY
+      - name: Smoke-test the installed commands
+        run: |
+          uv run --no-sync pdf-merge --help > /dev/null
+          uv run --no-sync docx-images --help > /dev/null
+          uv run --no-sync moneno-x --list
+          uv run --no-sync moneno-x sample_experiment hello

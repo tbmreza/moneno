@@ -6,10 +6,10 @@ import re
 import runpy
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(no_args_is_help=False)
@@ -40,8 +40,10 @@ def package_for_import(module: str) -> str:
     return IMPORT_TO_PACKAGE.get(top, top)
 
 
-def suggest(name: str, known: List[str]) -> List[str]:
+def suggest(name: str, known: list[str]) -> list[str]:
     """Return up to 3 likely intended experiment names for a mistyped *name*."""
+    if not name:
+        return []
     prefix = [k for k in known if k.startswith(name) or name.startswith(k)]
     # Compare against the leading part too, so "sampel" finds "sample_experiment".
     fuzzy = [
@@ -50,7 +52,7 @@ def suggest(name: str, known: List[str]) -> List[str]:
         if difflib.SequenceMatcher(None, name, k).ratio() >= 0.5
         or difflib.SequenceMatcher(None, name, k[: len(name)]).ratio() >= 0.8
     ]
-    seen: List[str] = []
+    seen: list[str] = []
     for k in prefix + fuzzy:
         if k not in seen:
             seen.append(k)
@@ -75,7 +77,7 @@ def experiments_dir() -> Path:
     return Path(__file__).resolve().parent / "experimental"
 
 
-def discover(directory: Path) -> List[Tuple[str, str]]:
+def discover(directory: Path) -> list[tuple[str, str]]:
     """Return ``[(name, summary), ...]`` for ``*.py`` files in *directory*.
 
     Only flat ``*.py`` files are considered; names starting with ``_`` are
@@ -83,7 +85,7 @@ def discover(directory: Path) -> List[Tuple[str, str]]:
     cannot be parsed is listed with summary ``(unparseable)``.
     """
     directory = Path(directory)
-    results: List[Tuple[str, str]] = []
+    results: list[tuple[str, str]] = []
     for path in sorted(directory.glob("*.py")):
         if path.name.startswith("_"):
             continue
@@ -125,27 +127,29 @@ def complete_experiment(incomplete: str):
             yield name
 
 
-def _run(name: str, args: List[str]) -> None:
+def _run(name: str, args: list[str]) -> None:
     directory = experiments_dir()
     known = {n for n, _ in discover(directory)}
     if name not in known:
-        err_console.print(f"[red]Unknown experiment: {name!r}[/red]")
+        err_console.print(f"[red]Unknown experiment: {escape(repr(name))}[/red]")
         suggestions = suggest(name, sorted(known))
         if suggestions:
             err_console.print("Did you mean: " + ", ".join(suggestions) + "?")
-        raise sys.exit(2)
+        sys.exit(2)
 
     sys.argv = [name, *args]
     try:
         runpy.run_module(f"moneno.experimental.{name}", run_name="__main__")
     except ModuleNotFoundError as exc:
         missing = exc.name or ""
-        if missing.startswith("moneno."):
+        # No module name, or one of our own modules: a bug in the experiment,
+        # not a dependency to install.
+        if not missing or missing.startswith("moneno"):
             raise
         package = package_for_import(missing)
-        err_console.print(f"[red]Missing dependency '{missing}'.[/red]")
+        err_console.print(f"[red]Missing dependency {escape(repr(missing))}.[/red]")
         err_console.print(f"Run: uv add --optional experimental {package} && make setup")
-        raise sys.exit(1)
+        sys.exit(1)
 
 
 def _list() -> None:
@@ -153,7 +157,7 @@ def _list() -> None:
     table.add_column("Name")
     table.add_column("Description")
     for name, summary in discover(experiments_dir()):
-        table.add_row(name, summary)
+        table.add_row(escape(name), escape(summary))
     console.print(table)
 
 
@@ -161,25 +165,26 @@ def _new(name: str) -> None:
     try:
         path = scaffold(name, experiments_dir())
     except ValueError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1)
-    console.print(f"[green]Created {path}[/green]")
+        err_console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    console.print(f"[green]Created {escape(str(path))}[/green]")
     console.print(f"Run it with: moneno-x {name}")
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def main(
     ctx: typer.Context,
-    name: Optional[str] = typer.Argument(
+    name: str | None = typer.Argument(
         None, autocompletion=complete_experiment, help="Experiment name to run"
     ),
     list_experiments: bool = typer.Option(False, "--list", help="List available experiments"),
-    new: Optional[str] = typer.Option(None, "--new", help="Scaffold a new experiment"),
+    new: str | None = typer.Option(None, "--new", help="Scaffold a new experiment"),
 ) -> None:
     """Run or scaffold experimental scripts.
 
-    Flags that collide with the launcher's own flags (such as ``--help``) must
-    be separated from the experiment's args with ``--``.
+    Everything after the experiment name is passed to the experiment as-is,
+    including flags like --help. A "--" right after the name is optional and
+    is dropped.
     """
     if new is not None:
         _new(new)
@@ -194,8 +199,11 @@ def cli() -> None:
     args = sys.argv[1:]
     if args and not args[0].startswith("-"):
         known = {n for n, _ in discover(experiments_dir())}
-        if args[0] in known or (args[0] != "--help" and NAME_RE.match(args[0])):
-            _run(args[0], args[1:])
+        if args[0] in known or NAME_RE.match(args[0]):
+            rest = args[1:]
+            if rest[:1] == ["--"]:
+                rest = rest[1:]
+            _run(args[0], rest)
             return
     app()
 

@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from moneno import launcher
@@ -78,7 +79,10 @@ def test_new_scaffolds(tmp_path: Path, monkeypatch) -> None:
 
 def test_cli_argument_forwarding(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
-    _write(tmp_path / "exp.py", 'import sys\nif __name__ == "__main__": print("ARGS:", sys.argv[1:])\n')
+    _write(
+        tmp_path / "exp.py",
+        'import sys\nif __name__ == "__main__": print("ARGS:", sys.argv[1:])\n',
+    )
 
     monkeypatch.setattr("sys.argv", ["moneno-x", "exp", "--help", "-v"])
     called = False
@@ -123,3 +127,83 @@ def test_suggest_finds_transposed_prefix() -> None:
     assert launcher.suggest("sample_experimnt", known)[0] == "sample_experiment"
     assert launcher.suggest("qr", known)[0] == "qr_string"
     assert launcher.suggest("zzzz", known) == []
+
+
+# --- unusual input ------------------------------------------------------------
+
+
+def test_markup_in_unknown_name_does_not_crash(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
+
+    result = CliRunner().invoke(launcher.app, ["[/red]"])
+
+    assert result.exit_code == 2
+    assert "[/red]" in result.output
+
+
+def test_markup_in_new_name_does_not_crash(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
+
+    result = CliRunner().invoke(launcher.app, ["--new", "[/x]"])
+
+    assert result.exit_code == 1
+    assert "[/x]" in result.output
+
+
+def test_markup_in_docstring_is_listed_verbatim(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
+    _write(tmp_path / "tagged.py", '"""Uses [bold]brackets[/bold] and [/oops]."""\n')
+
+    result = CliRunner().invoke(launcher.app, ["--list"])
+
+    assert result.exit_code == 0, result.output
+    assert "[bold]brackets[/bold]" in result.output
+
+
+def test_empty_name_has_no_suggestions() -> None:
+    assert launcher.suggest("", ["qr_string", "sample_experiment"]) == []
+
+
+def test_leading_double_dash_is_dropped(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
+    _write(tmp_path / "exp.py", '"""x"""\n')
+    seen = {}
+    monkeypatch.setattr(launcher, "_run", lambda name, args: seen.update(name=name, args=args))
+
+    monkeypatch.setattr("sys.argv", ["moneno-x", "exp", "--", "--help", "--", "x"])
+    launcher.cli()
+
+    assert seen == {"name": "exp", "args": ["--help", "--", "x"]}
+
+
+def test_module_not_found_without_name_is_reraised(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
+    _write(tmp_path / "buggy.py", '"""x"""\n')
+
+    def fake_run_module(*_a, **_k):
+        raise ModuleNotFoundError("custom failure")
+
+    monkeypatch.setattr(launcher.runpy, "run_module", fake_run_module)
+
+    with pytest.raises(ModuleNotFoundError):
+        launcher._run("buggy", [])
+
+
+def test_experiment_exit_code_is_preserved(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher, "experiments_dir", lambda: tmp_path)
+    _write(tmp_path / "exits.py", '"""x"""\n')
+
+    def fake_run_module(*_a, **_k):
+        raise SystemExit(7)
+
+    monkeypatch.setattr(launcher.runpy, "run_module", fake_run_module)
+
+    with pytest.raises(SystemExit) as info:
+        launcher._run("exits", [])
+    assert info.value.code == 7
+
+
+def test_non_utf8_experiment_is_listed_as_unparseable(tmp_path: Path) -> None:
+    (tmp_path / "latin1.py").write_bytes(b'"""caf\xe9"""\n')
+
+    assert dict(launcher.discover(tmp_path))["latin1"] == "(unparseable)"
