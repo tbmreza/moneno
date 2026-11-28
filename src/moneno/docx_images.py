@@ -1,12 +1,16 @@
 """Extract original-quality images from a .docx (a zip of ``word/media/*``)."""
 
+import posixpath
+import re
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
-from typing import List, Tuple
+from typing import Callable, List, Optional, Set, Tuple
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer()
@@ -18,66 +22,124 @@ REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 R_EMBED = f"{{{REL_NS}}}embed"
 R_ID = f"{{{REL_NS}}}id"
 
+# Characters Windows refuses in file names, plus ASCII control characters.
+_UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+# Errors zipfile can raise while reading a damaged or unsupported archive member.
+_ZIP_READ_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError)
+
 
 class DocxError(Exception):
     """Expected, user-facing .docx extraction error."""
 
 
+def _basename(member: str) -> str:
+    """Last path component of a zip member, treating ``/`` and ``\\`` alike."""
+    return member.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _safe_name(name: str) -> str:
+    """Make *name* a valid file name on Windows, macOS and Linux."""
+    name = _UNSAFE_CHARS.sub("_", name).rstrip(" .")
+    return name or "image"
+
+
+def _is_media(member: str) -> bool:
+    return member.startswith("word/media/") and _basename(member) not in ("", ".", "..")
+
+
 def _media_members(zf: zipfile.ZipFile) -> List[str]:
-    return [
-        name
-        for name in zf.namelist()
-        if name.startswith("word/media/") and not name.endswith("/")
-    ]
+    return [name for name in zf.namelist() if _is_media(name)]
 
 
 def _ordered_members(zf: zipfile.ZipFile, members: List[str]) -> List[str]:
-    """Order members by appearance in ``word/document.xml`` (via its rels)."""
+    """Order members by appearance in ``word/document.xml`` (via its rels).
+
+    Media not referenced from the document body (headers, footers, unused
+    images) follow in archive-name order so nothing is lost. Raises
+    ``ET.ParseError`` if the document or its rels are not valid XML.
+    """
     rels_path = "word/_rels/document.xml.rels"
     doc_path = "word/document.xml"
+    names = set(zf.namelist())
 
     rel_map: dict = {}
-    if rels_path in zf.namelist():
+    if rels_path in names:
         root = ET.fromstring(zf.read(rels_path))
         for rel in root:
             rid = rel.get("Id")
             target = rel.get("Target")
-            if rid and target:
-                rel_map[rid] = Path(target).name
+            if not rid or not target or rel.get("TargetMode") == "External":
+                continue
+            # Targets are relative to word/, or absolute from the package root.
+            if target.startswith("/"):
+                resolved = posixpath.normpath(target.lstrip("/"))
+            else:
+                resolved = posixpath.normpath(posixpath.join("word", target))
+            rel_map[rid] = resolved
 
-    by_name = {Path(m).name: m for m in members}
+    wanted = set(members)
     ordered: List[str] = []
-    if doc_path in zf.namelist():
+    seen: Set[str] = set()
+    if doc_path in names:
         root = ET.fromstring(zf.read(doc_path))
         for el in root.iter():
             rid = el.get(R_EMBED) or el.get(R_ID)
-            if rid and rid in rel_map:
-                name = rel_map[rid]
-                if name in by_name and name not in ordered:
-                    ordered.append(name)
+            member = rel_map.get(rid) if rid else None
+            if member in wanted and member not in seen:
+                ordered.append(member)
+                seen.add(member)
 
-    # Append any media not referenced in document.xml (sorted) so nothing is lost.
-    remaining = sorted(set(by_name) - set(ordered))
-    ordered.extend(remaining)
-
-    return [by_name[name] for name in ordered if name in by_name]
+    ordered.extend(sorted(wanted - seen))
+    return ordered
 
 
-def extract_images(docx: Path, out_dir: Path, ordered: bool = False) -> List[Tuple[str, int]]:
+def _unique(name: str, used: Set[str]) -> str:
+    """Return *name*, or ``stem_2.ext``, ``stem_3.ext``... if already used.
+
+    Comparison ignores case, since Windows and macOS file systems do.
+    """
+    candidate = name
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    n = 2
+    while candidate.casefold() in used:
+        candidate = f"{stem}_{n}.{ext}" if dot else f"{stem}_{n}"
+        n += 1
+    used.add(candidate.casefold())
+    return candidate
+
+
+def extract_images(
+    docx: Path,
+    out_dir: Path,
+    ordered: bool = False,
+    on_warning: Optional[Callable[[str], None]] = None,
+) -> List[Tuple[str, int]]:
     """Extract ``word/media/*`` from *docx* into *out_dir*.
 
-    Copies bytes verbatim (no re-encoding). Uses only the basename of each zip
-    member (zip-slip safe). Returns ``[(output_filename, byte_size), ...]``.
+    Copies bytes verbatim (no re-encoding). Only the basename of each zip
+    member is used (zip-slip safe), made safe for every OS; names that collide
+    get a ``_2``, ``_3``... suffix rather than overwriting each other.
+    Returns ``[(output_filename, byte_size), ...]``.
+
+    If *ordered* is set but the document XML can't be parsed, images are
+    extracted in archive order and *on_warning* is called with a message.
     """
     docx = Path(docx)
     out_dir = Path(out_dir)
 
+    if docx.is_dir():
+        raise DocxError(f"'{docx}' is a directory, not a .docx file.")
     try:
         zf = zipfile.ZipFile(docx)
     except zipfile.BadZipFile as exc:
         raise DocxError(f"'{docx}' is not a valid .docx (zip) file.") from exc
     except FileNotFoundError as exc:
         raise DocxError(f"Input file not found: {docx}") from exc
+    except OSError as exc:
+        raise DocxError(f"Could not read '{docx}': {exc.strerror or exc}") from exc
 
     with zf:
         if "word/document.xml" not in zf.namelist():
@@ -88,19 +150,45 @@ def extract_images(docx: Path, out_dir: Path, ordered: bool = False) -> List[Tup
             raise DocxError(f"'{docx}' contains no images (no word/media/*).")
 
         if ordered:
-            members = _ordered_members(zf, members)
+            try:
+                members = _ordered_members(zf, members)
+            except (ET.ParseError, *_ZIP_READ_ERRORS):
+                if on_warning:
+                    on_warning(
+                        "Could not read the document's layout, so images are in "
+                        "archive order instead of order of appearance."
+                    )
 
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if out_dir.exists() and not out_dir.is_dir():
+            raise DocxError(f"Output path exists and is not a directory: {out_dir}")
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise DocxError(f"Could not create '{out_dir}': {exc.strerror or exc}") from exc
+
         results: List[Tuple[str, int]] = []
+        used: Set[str] = set()
         for index, member in enumerate(members, start=1):
-            name = Path(member).name
+            name = _safe_name(_basename(member))
             if ordered:
                 name = f"{index:03d}_{name}"
-            data = zf.read(member)
-            (out_dir / name).write_bytes(data)
+            name = _unique(name, used)
+            try:
+                data = zf.read(member)
+            except _ZIP_READ_ERRORS as exc:
+                raise DocxError(f"'{docx}' is damaged: could not read {member} ({exc}).") from exc
+            try:
+                (out_dir / name).write_bytes(data)
+            except OSError as exc:
+                raise DocxError(f"Could not write '{out_dir / name}': {exc.strerror or exc}") from exc
             results.append((name, len(data)))
 
     return results
+
+
+def _fail(message: str) -> None:
+    err_console.print(f"[red]{escape(message)}[/red]")
+    raise typer.Exit(1)
 
 
 @app.command()
@@ -115,25 +203,26 @@ def main(
     """Extract original-quality images from a .docx file."""
     out_dir = output if output is not None else docx.with_name(docx.stem + "_images")
 
-    if out_dir.exists() and any(out_dir.iterdir()) and not force:
-        err_console.print(
-            f"[red]Output directory is not empty: {out_dir} (use --force to proceed)[/red]"
-        )
-        raise typer.Exit(1)
+    if out_dir.exists() and not out_dir.is_dir():
+        _fail(f"Output path exists and is not a directory: {out_dir}")
+    if out_dir.is_dir() and any(out_dir.iterdir()) and not force:
+        _fail(f"Output directory is not empty: {out_dir} (use --force to proceed)")
+
+    def warn(message: str) -> None:
+        err_console.print(f"[yellow]{escape(message)}[/yellow]")
 
     try:
-        results = extract_images(docx, out_dir, ordered=ordered)
+        results = extract_images(docx, out_dir, ordered=ordered, on_warning=warn)
     except DocxError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1)
+        _fail(str(exc))
 
     table = Table(title="Extracted images")
     table.add_column("Name")
     table.add_column("Size", justify="right")
     for name, size in results:
-        table.add_row(name, f"{size:,} bytes")
+        table.add_row(escape(name), f"{size:,} bytes")
     console.print(table)
-    console.print(f"Extracted {len(results)} image(s) to {out_dir}")
+    console.print(f"Extracted {len(results)} image(s) to {escape(str(out_dir))}")
 
 
 if __name__ == "__main__":
